@@ -12,7 +12,7 @@ import unittest
 
 BASE_URL = "http://127.0.0.1:8000"
 MODEL = "/v2/models/mnist"
-EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "digit-7.json"
+EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
 
 def request(path, payload=None, *, raw=None):
@@ -34,7 +34,7 @@ def nested_image(data):
 class InferenceContractTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.example = json.loads(EXAMPLE.read_text())
+        cls.example = json.loads((EXAMPLES / "digit-7.json").read_text())
         status, cls.metadata = request(MODEL)
         if status != 200:
             raise AssertionError(f"Model metadata returned HTTP {status}: {cls.metadata}")
@@ -57,9 +57,12 @@ class InferenceContractTest(unittest.TestCase):
         return scores
 
     def test_health_and_metadata(self):
-        for path in ("/v2/health/live", "/v2/health/ready", MODEL + "/ready", MODEL + "/versions/1/ready"):
+        for path in ("/v2/health/live", "/v2/health/ready"):
             with self.subTest(path=path):
-                self.assertEqual(request(path)[0], 200)
+                self.assertEqual(request(path), (200, {"live": True}))
+        for path in (MODEL + "/ready", MODEL + "/versions/1/ready"):
+            with self.subTest(path=path):
+                self.assertEqual(request(path), (200, {"name": "mnist", "ready": True}))
         status, server = request("/v2")
         self.assertEqual(status, 200)
         self.assertEqual(set(server), {"name", "version", "extensions"})
@@ -79,13 +82,33 @@ class InferenceContractTest(unittest.TestCase):
         tensor["data"] = nested_image(tensor["data"])
         self.assertEqual(self.assert_prediction(nested, MODEL + "/versions/1", digit=7), flat_scores)
 
+    def test_real_samples_cover_all_digits(self):
+        samples = json.loads((EXAMPLES / "mnist-test-samples.json").read_text())
+        for digit in range(10):
+            with self.subTest(digit=digit):
+                self.assertEqual(sum(sample["label"] == digit for sample in samples), 3)
+
+        for sample in samples:
+            with self.subTest(index=sample["index"], label=sample["label"]):
+                pixels = [pixel / 255 for row in sample["pixels"] for pixel in row]
+                payload = {
+                    "id": f"mnist-test-{sample['index']}",
+                    "inputs": [{**self.input, "data": pixels}],
+                    "outputs": [{"name": self.output["name"]}],
+                }
+                self.assert_prediction(payload, digit=sample["label"])
+
     def test_generated_inputs_from_metadata(self):
         rng = random.Random(10431)
         count = prod(self.input["shape"])
         data = [[0.0] * count, [1.0] * count]
         data.extend([rng.uniform(-2.0, 2.0) for _ in range(count)] for _ in range(40))
+        data.extend([rng.randrange(256) / 255 for _ in range(count)] for _ in range(40))
         payloads = [
-            {"id": f"generated-{index}", "inputs": [{**self.input, "data": pixels}]}
+            {
+                "id": f"generated-{index}",
+                "inputs": [{**self.input, "data": nested_image(pixels) if index % 2 else pixels}],
+            }
             for index, pixels in enumerate(data)
         ]
         with ThreadPoolExecutor(max_workers=8) as pool:
@@ -119,6 +142,7 @@ class InferenceContractTest(unittest.TestCase):
             (MODEL + "/infer", {"inputs": []}, 400),
             (MODEL + "/infer", {**self.example, "inputs": self.example["inputs"] * 2}, 400),
             (MODEL + "/infer", {**self.example, "outputs": [{"name": "unknown"}]}, 400),
+            (MODEL + "/infer", {**self.example, "outputs": self.example["outputs"] * 2}, 400),
             (MODEL + "/infer", {**self.example, "id": 123}, 400),
             ("/v2/models/unknown", None, 404),
             (MODEL + "/versions/2/ready", None, 404),

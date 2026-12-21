@@ -1,15 +1,35 @@
-import http from 'k6/http';
 import { check } from 'k6';
+import { SharedArray } from 'k6/data';
+import exec from 'k6/execution';
+import http from 'k6/http';
 
-const payload = open('../examples/digit-7.json');
+const baseUrl = __ENV.BASE_URL || 'http://127.0.0.1:8000';
+const vus = Number(__ENV.VUS || 1);
+const duration = __ENV.DURATION || '20s';
+const repetition = Number(__ENV.REPETITION || 1);
+const samples = new SharedArray('MNIST test images', () => {
+  return JSON.parse(open('../examples/mnist-test-samples.json')).map((image) => {
+    const id = `mnist-test-${image.index}`;
+    const payload = JSON.stringify({
+      id,
+      inputs: [{
+        name: 'Input3',
+        shape: [1, 1, 28, 28],
+        datatype: 'FP32',
+        data: image.pixels.flat().map((pixel) => pixel / 255),
+      }],
+    });
+    return { id, label: image.label, payload };
+  });
+});
 
 export const options = {
   scenarios: {
     inference: {
       executor: 'constant-vus',
-      vus: Number(__ENV.VUS || 1),
-      duration: __ENV.DURATION || '20s',
-      gracefulStop: '3s',
+      vus,
+      duration,
+      gracefulStop: '5s',
     },
   },
   summaryTrendStats: ['med', 'p(95)', 'p(99)'],
@@ -19,45 +39,55 @@ export const options = {
   },
 };
 
+function matchesPrediction(response, sample) {
+  if (response.status !== 200) return false;
+  let result;
+  try {
+    result = response.json();
+  } catch (_) {
+    return false;
+  }
+  const output = result?.outputs?.[0];
+  return result?.id === sample.id &&
+    result.model_name === 'mnist' &&
+    result.model_version === '1' &&
+    result.outputs?.length === 1 &&
+    output?.name === 'Plus214_Output_0' &&
+    output.datatype === 'FP32' &&
+    output.shape?.length === 2 &&
+    output.shape[0] === 1 &&
+    output.shape[1] === 10 &&
+    Array.isArray(output.data) &&
+    output.data.length === 10 &&
+    output.data.every(Number.isFinite) &&
+    output.data.indexOf(Math.max(...output.data)) === sample.label;
+}
+
 export default function () {
-  const baseUrl = __ENV.BASE_URL || 'http://127.0.0.1:8000';
-  const result = http.post(baseUrl + '/v2/models/mnist/infer', payload, {
+  const sample = samples[exec.scenario.iterationInTest % samples.length];
+  const result = http.post(`${baseUrl}/v2/models/mnist/infer`, sample.payload, {
     headers: { 'Content-Type': 'application/json' },
     timeout: '5s',
   });
-  check(result, {
-    'HTTP 200': (response) => response.status === 200,
-    'correct model output': (response) => {
-      if (response.status !== 200) return false;
-      const result = response.json();
-      const output = result.outputs?.[0];
-      return result.id === 'example-digit-7' &&
-        output?.name === 'Plus214_Output_0' &&
-        output.datatype === 'FP32' &&
-        output.shape?.[0] === 1 &&
-        output.shape?.[1] === 10 &&
-        output.data?.length === 10 &&
-        output.data.every(Number.isFinite) &&
-        output.data.indexOf(Math.max(...output.data)) === 7;
-    },
-  });
+  check(result, { 'valid prediction': (response) => matchesPrediction(response, sample) });
 }
 
 export function handleSummary(data) {
   const requests = data.metrics.http_reqs.values;
-  const duration = data.metrics.http_req_duration.values;
+  const latency = data.metrics.http_req_duration.values;
   const failed = data.metrics.http_req_failed.values;
   const checks = data.metrics.checks.values;
   const summary = {
-    vus: Number(__ENV.VUS || 1),
-    duration: __ENV.DURATION || '20s',
+    vus,
+    repetition,
+    duration,
     requests: requests.count,
     requests_per_second: requests.rate,
-    p50_ms: duration.med,
-    p95_ms: duration['p(95)'],
-    p99_ms: duration['p(99)'],
-    http_error_rate: failed.rate,
-    check_failure_rate: 1 - checks.rate,
+    p50_ms: latency.med,
+    p95_ms: latency['p(95)'],
+    p99_ms: latency['p(99)'],
+    http_errors: failed.passes,
+    invalid_predictions: checks.fails,
   };
   const rendered = JSON.stringify(summary, null, 2) + '\n';
   const outputs = { stdout: rendered };

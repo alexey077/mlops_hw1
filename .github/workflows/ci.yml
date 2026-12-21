@@ -21,119 +21,128 @@ permissions:
 
 env:
   TEST_IMAGE: mlops-hw1:test
-  K6_IMAGE: grafana/k6:1.6.0
   TARGET_PLATFORM: linux/amd64
 
 jobs:
   verify:
-    name: Build, run and test the image
+    name: Build and test the MNIST image
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: docker/setup-buildx-action@v3
+      - name: Verify the pinned Hugging Face model
+        run: sha256sum --check models/SHA256SUMS
 
-      - name: Build image
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build the image for Linux amd64
         run: docker buildx build --platform "$TARGET_PLATFORM" --tag "$TEST_IMAGE" --load .
 
-      - name: Check size and start under the course resource limits
+      - name: Run under 4 CPU and 16 GiB and check the REST contract
+        run: bash scripts/check_image.sh "$TEST_IMAGE"
+
+      - name: Show service logs on failure
+        if: failure()
+        run: docker logs mnist || true
+
+  publish:
+    name: Test the public image and promote it to latest
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Publish the revision tag and check the registry size
+        id: candidate
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          size=$(docker image inspect "$TEST_IMAGE" --format '{{.Size}}')
-          printf 'Local image size: %s bytes\n' "$size"
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx build --platform "$TARGET_PLATFORM" --sbom=true --provenance=mode=min --push \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$image:sha-$GITHUB_SHA" \
+            --metadata-file "$RUNNER_TEMP/image-build.json" .
+
+          digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/image-build.json")
+          image_ref="$image@$digest"
+          platform_digest=$(docker buildx imagetools inspect --raw "$image_ref" \
+            | jq -er '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest')
+          size=$(docker buildx imagetools inspect --raw "$image@$platform_digest" \
+            | jq -er '[.config.size, (.layers[].size)] | add')
+          printf 'Compressed Linux amd64 image: %s bytes\n' "$size"
           test "$size" -lt 1000000000
-          docker run --detach --name mnist --cpus=4 --memory=16g -p 127.0.0.1:8000:8000 "$TEST_IMAGE"
-          for attempt in {1..30}; do
-            if curl --fail --silent --max-time 2 --output /dev/null \
-              http://127.0.0.1:8000/v2/health/ready; then
-              printf 'MNIST API is ready after %s readiness probe(s).\n' "$attempt"
-              break
-            fi
-            if [[ "$(docker inspect --format '{{.State.Running}}' mnist)" != true ]]; then
-              printf 'MNIST container exited before becoming ready.\n' >&2
-              exit 1
-            fi
-            sleep 1
-          done
-          curl --fail --silent --show-error --max-time 2 \
-            http://127.0.0.1:8000/v2/health/ready
+          {
+            printf 'image=%s\n' "$image"
+            printf 'image_ref=%s\n' "$image_ref"
+            printf 'registry_size=%s\n' "$size"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Verify the REST contract and generated inputs
-        run: python3 tests/test_contract.py
-
-      - name: Run the load test
-        if: github.event_name != 'pull_request'
+      - name: Pull by digest without credentials and verify the public container
+        env:
+          IMAGE_REF: ${{ steps.candidate.outputs.image_ref }}
         run: |
-          mkdir -p benchmark/results
-          docker pull "$K6_IMAGE"
-          run_k6() {
-            docker run --rm --network host --user "$(id -u):$(id -g)" \
-              -v "$PWD:/src:ro" -v "$PWD/benchmark/results:/results" \
-              -w /src -e VUS="$1" -e DURATION="$2" -e RESULT_PATH="$3" \
-              "$K6_IMAGE" run --quiet benchmark/load.js
-          }
-          run_k6 1 5s ''
-          for vus in 1 5 20; do
-            run_k6 "$vus" 20s "/results/vus-${vus}.json"
-          done
+          set -euo pipefail
+          anonymous_config=$(mktemp -d "$RUNNER_TEMP/docker-anonymous.XXXXXX")
+          printf '{"auths":{}}\n' > "$anonymous_config/config.json"
+          docker --config "$anonymous_config" pull --platform "$TARGET_PLATFORM" "$IMAGE_REF"
+          bash scripts/check_image.sh "$IMAGE_REF"
+
+      - name: Benchmark the pulled image
+        env:
+          IMAGE_REF: ${{ steps.candidate.outputs.image_ref }}
+        run: |
+          set -euo pipefail
+          bash benchmark/run.sh benchmark/results
           cpu_count=$(nproc)
           ram_gib=$(awk '/^MemTotal:/ {printf "%.1f", $2 / 1024 / 1024}' /proc/meminfo)
           cpu_model=$(awk -F ': ' '/^model name/ {print $2; exit}' /proc/cpuinfo)
           python3 benchmark/render_report.py benchmark/results \
-            --revision "$GITHUB_SHA" \
-            --environment "Контейнер Linux amd64 с лимитами 4 CPU и 16 ГиБ памяти, четыре процесса Uvicorn. GitHub Actions, Ubuntu 24.04, $cpu_count доступных CPU ($cpu_model), $ram_gib ГиБ памяти. k6 и сервис работали на одном runner." \
+            --revision "$GITHUB_SHA" --image "$IMAGE_REF" \
+            --environment "Ubuntu 24.04, $cpu_count CPU ($cpu_model), $ram_gib ГиБ памяти. k6 и сервис работали на одном раннере GitHub Actions." \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
             --output benchmark/results/report.md
           cat benchmark/results/report.md >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Store the benchmark report and raw measurements
-        if: always() && github.event_name != 'pull_request'
-        uses: actions/upload-artifact@v4
+      - name: Save the report, k6 summaries and container metrics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: benchmark
           path: benchmark/results/
           if-no-files-found: ignore
 
-      - name: Show service logs when a check fails
-        if: failure()
-        run: docker logs mnist
-
-  publish:
-    name: Publish a verified revision to GHCR
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-    needs: verify
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: docker/setup-buildx-action@v3
-
-      - name: Log in and publish the image with an SBOM
+      - name: Promote the tested digest to latest
         env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE: ${{ steps.candidate.outputs.image }}
+          IMAGE_REF: ${{ steps.candidate.outputs.image_ref }}
+          REGISTRY_SIZE: ${{ steps.candidate.outputs.registry_size }}
         run: |
-          image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker buildx build --platform "$TARGET_PLATFORM" --sbom=true --push \
-            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            --tag "$image:sha-$GITHUB_SHA" --tag "$image:latest" \
-            --metadata-file "$RUNNER_TEMP/image-build.json" .
-
-      - name: Verify the registry manifest and compressed size
-        run: |
-          image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/image-build.json")
-          platform_digest=$(docker buildx imagetools inspect --raw "$image@$digest" \
-            | jq -er '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest')
-          size=$(docker buildx imagetools inspect --raw "$image@$platform_digest" \
-            | jq -er '[.config.size, (.layers[].size)] | add')
-          test "$size" -lt 1000000000
+          set -euo pipefail
+          docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE_REF"
+          docker buildx imagetools inspect --raw "$IMAGE:latest" > "$RUNNER_TEMP/latest-manifest.json"
+          docker buildx imagetools inspect --raw "$IMAGE_REF" > "$RUNNER_TEMP/tested-manifest.json"
+          cmp "$RUNNER_TEMP/latest-manifest.json" "$RUNNER_TEMP/tested-manifest.json"
           {
             printf '### GHCR image\n\n'
-            printf -- '- Immutable reference: %s@%s\n' "$image" "$digest"
-            printf -- '- Revision tag: %s:sha-%s\n' "$image" "$GITHUB_SHA"
-            printf -- '- Compressed Linux amd64 image size: %s bytes\n' "$size"
+            printf -- '- Tested public reference: `%s`\n' "$IMAGE_REF"
+            printf -- '- Revision tag: `%s:sha-%s`\n' "$IMAGE" "$GITHUB_SHA"
+            printf -- '- Compressed Linux amd64 image: %s bytes\n' "$REGISTRY_SIZE"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Show service logs on failure
+        if: failure()
+        run: docker logs mnist || true
