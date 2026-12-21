@@ -9,9 +9,10 @@
 | Параметр | Значение |
 | --- | --- |
 | Реестр | [GHCR](https://github.com/alexey077/mlops_hw1/pkgs/container/mlops_hw1) |
-| Образ для сдачи | `ghcr.io/alexey077/mlops_hw1@sha256:89ce9d25788d17cc4df452ad858731968f4c6483d5cab7236db764d772c39460` |
+| Образ для сдачи | `ghcr.io/alexey077/mlops_hw1@sha256:1368aa17ceceffbfee88d0fc55b45f53bca31e1c3c07de3123be41ddeecad48b` |
 | Последняя успешная сборка | `ghcr.io/alexey077/mlops_hw1:latest` |
 | Размер для `linux/amd64` в реестре | 85,7 МБ |
+| Размер с SBOM и данными сборки | 88,3 МБ |
 | Платформа | `linux/amd64` |
 | Порт в контейнере | `8000` |
 | Имя и версия модели | `mnist`, `1` |
@@ -20,13 +21,13 @@
 Образ для сдачи доступен из публичного GHCR. Для скачивания учётная запись не нужна.
 
 ```bash
-model_image=ghcr.io/alexey077/mlops_hw1@sha256:89ce9d25788d17cc4df452ad858731968f4c6483d5cab7236db764d772c39460
+model_image=ghcr.io/alexey077/mlops_hw1@sha256:1368aa17ceceffbfee88d0fc55b45f53bca31e1c3c07de3123be41ddeecad48b
 docker pull --platform linux/amd64 "$model_image"
 docker run --rm --platform linux/amd64 --name mnist \
   --cpus=4 --memory=16g -p 8000:8000 "$model_image"
 ```
 
-Модель входит в образ и загружается при старте. Для предсказаний контейнеру достаточно CPU. Образ собран из ревизии `8a48f7e`. Сборка, тесты и публикация прошли в [GitHub Actions #2](https://github.com/alexey077/mlops_hw1/actions/runs/50851345702).
+Модель входит в образ и загружается при старте. Для предсказаний контейнеру достаточно CPU. Образ собран из ревизии `ee0f958`. Сборка, тесты и публикация прошли в [GitHub Actions #4](https://github.com/alexey077/mlops_hw1/actions/runs/50855868045).
 
 ## Проверка сервиса
 
@@ -57,39 +58,87 @@ python3 tests/test_contract.py
 | GET | `/v2/models/mnist/ready` | Проверка готовности модели |
 | POST | `/v2/models/mnist/infer` | Вычисление предсказания |
 
-Адреса модели также доступны в варианте `/v2/models/mnist/versions/1` с нужным суффиксом. Некорректное тело возвращает HTTP 400 и JSON вида `{"error": "..."}`. Неизвестная модель или версия возвращает HTTP 404. Тесты проверяют маршруты, классификацию цифры, конкурентные запросы, случайные входы на основе метаданных и ошибки формата.
+Адреса модели также доступны в варианте `/v2/models/mnist/versions/1` с нужным суффиксом. Некорректное тело возвращает HTTP 400 и JSON вида `{"error": "..."}`. Неизвестная модель или версия возвращает HTTP 404. Проверки покрывают маршруты и сигнатуры, 30 размеченных изображений всех 10 классов, 82 сгенерированных тензора, параллельные запросы, оба способа передачи пикселей и ошибки формата. [Тесты HTTP-контракта](tests/test_contract.py).
 
 ## Сборка и CI/CD
 
 ```bash
+sha256sum --check models/SHA256SUMS
 docker build --platform linux/amd64 -t mlops-hw1:local .
-docker run --rm --platform linux/amd64 --cpus=4 --memory=16g \
-  -p 8000:8000 mlops-hw1:local
+bash scripts/check_image.sh mlops-hw1:local
 ```
 
-При изменениях в коде GitHub Actions собирает образ, запускает его с лимитами 4 CPU и 16 ГиБ памяти и выполняет тесты. При успешной проверке ревизии в `main` workflow также гоняет нагрузку и публикует образ в GHCR с тегами `latest` и `sha-<commit>`. Публикация включает SBOM. Workflow проверяет, что размер сжатых слоёв образа `linux/amd64` в реестре меньше 1 ГБ.
+Скрипт запускает контейнер `mnist` на порту 8000 с лимитами 4 CPU и 16 ГиБ памяти, ждёт готовности и проверяет REST-контракт. Контейнер остаётся запущенным для повторной проверки и замеров. После завершения его можно остановить командой `docker rm -f mnist`.
 
-Прямые зависимости сервиса — FastAPI, Uvicorn и ONNX. [Список версий](requirements.txt) также закрепляет транзитивные зависимости, включая NumPy, который нужен для тензоров и входит в зависимости ONNX. Модель исполняется встроенным `onnx.reference.ReferenceEvaluator`. Тест HTTP-контракта использует стандартную библиотеку Python, генератор нагрузки запускается отдельно от сервиса.
+Модель входит в образ. Базовый Python-образ закреплён по дайджесту, версии Python-пакетов закреплены в [requirements.txt](requirements.txt). FastAPI и Uvicorn обслуживают HTTP, а `onnx.reference.ReferenceEvaluator` исполняет ONNX-граф на CPU. Процесс запускается от непривилегированного пользователя. При старте каждый worker загружает модель и пробует вычислить оценки на нулевом входе.
+
+GitHub Actions проверяет SHA-256 весов, собирает образ для `linux/amd64` и тестирует его под лимитами задания. Для `main` пайплайн публикует тег ревизии с SBOM и сопоставляет размер сжатых слоёв и конфигурации с лимитом 1 ГБ. Затем пайплайн скачивает образ без учётных данных, запускает его по дайджесту и повторяет тесты. После успешного нагрузочного прогона `latest` начинает ссылаться на тот же дайджест. [Сценарий GitHub Actions](.github/workflows/ci.yml).
 
 ## Нагрузочное тестирование
 
-При 20 виртуальных пользователях сервис обработал 329,68 запроса в секунду при p95 90,86 мс. Все 9 089 запросов в трёх измерениях прошли без ошибок. [Отчёт о нагрузочном тестировании](benchmark/report.md) · [Исходные метрики в GitHub Actions](https://github.com/alexey077/mlops_hw1/actions/runs/50851345702/artifacts/17459847574).
+Все **54 898 запросов** в 12 прогонах прошли без HTTP-ошибок и ошибок проверки ответа. При 50 виртуальных пользователях медиана пропускной способности составила **468,48 запроса/с**, медиана p95 — **182,09 мс**.
 
-Для локального прогона нужен k6 1.6.0 и запущенный сервис.
+k6 по кругу отправлял сервису 30 снимков из тестовой части MNIST. После 5 секунд прогрева запускались 1, 5, 20 и 50 виртуальных пользователей, по три прогона по 20 секунд. Отчёт содержит throughput, p50/p95/p99, разброс по повторам, количество ошибок и пики CPU и памяти. [Отчёт с результатами](benchmark/report.md) · [Замеры GitHub Actions](https://github.com/alexey077/mlops_hw1/actions/runs/50855868045).
+
+Чтобы повторить весь замер в Linux с Docker, запустите контейнер через `scripts/check_image.sh`, затем выполните команды в папке репозитория.
 
 ```bash
-mkdir -p benchmark/results
-VUS=1 DURATION=5s k6 run --quiet benchmark/load.js
-for vus in 1 5 20; do
-  VUS="$vus" DURATION=20s RESULT_PATH="benchmark/results/vus-$vus.json" \
-    k6 run --quiet benchmark/load.js
-done
-python3 benchmark/render_report.py benchmark/results \
-  --revision "$(git rev-parse HEAD)" \
-  --environment "Укажите ОС, число CPU, объём памяти и способ запуска сервиса"
+results_dir=$(mktemp -d)
+bash benchmark/run.sh "$results_dir"
+python3 benchmark/render_report.py "$results_dir" \
+  --revision "$(git rev-parse HEAD)" --image mlops-hw1:local \
+  --environment "Укажите ОС, модель CPU и объём памяти" \
+  --output "$results_dir/report.md"
 ```
+
+## Проверка качества модели
+
+На полной тестовой части MNIST модель правильно определила **9 890 из 10 000** цифр. Точность top‑1 составила **98,90%**. При проверке использовались веса из образа и тот же `DigitModel`, что обслуживает HTTP-запросы. Для каждого изображения пиксели делились на 255, предсказанием считался индекс максимальной оценки.
+
+<details>
+<summary>Как воспроизвести оценку</summary>
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python - <<'PY'
+from gzip import decompress
+from urllib.request import urlopen
+
+import numpy as np
+from service import DigitModel
+
+source = "https://ossci-datasets.s3.amazonaws.com/mnist"
+
+def read_dataset_file(filename, header_size):
+    with urlopen(f"{source}/{filename}", timeout=30) as response:
+        return np.frombuffer(decompress(response.read()), dtype=np.uint8, offset=header_size)
+
+model = DigitModel.load()
+images = read_dataset_file("t10k-images-idx3-ubyte.gz", 16).reshape(-1, *model.input.shape)
+labels = read_dataset_file("t10k-labels-idx1-ubyte.gz", 8)
+correct = sum(
+    model.predict(image.astype(np.float32) / 255).argmax() == label
+    for image, label in zip(images, labels, strict=True)
+)
+print(f"{correct}/{len(labels)} ({correct / len(labels):.2%})")
+PY
+```
+
+</details>
+
+## Соответствие заданию
+
+| Требование | Где проверить |
+| --- | --- |
+| Готовая модель с Hugging Face | [Ревизия MNIST-12](https://huggingface.co/onnxmodelzoo/mnist-12/tree/1cd752f4a3d818fa215aa621c78b8a10a4a1a3a5) · [SHA-256 файла](models/SHA256SUMS) |
+| Open Inference Protocol V2 | [Запросы, сигнатуры и ошибки](#проверка-сервиса) · [Тесты](tests/test_contract.py) |
+| Docker и лимиты 4 CPU и 16 ГиБ | [Dockerfile](Dockerfile) · [Скрипт проверки лимитов](scripts/check_image.sh) |
+| CI/CD и публичный OCI-реестр, размер до 1 ГБ | [Запуск сборки и публикации](https://github.com/alexey077/mlops_hw1/actions/runs/50855868045) · [Запуск образа по дайджесту](#запуск-опубликованного-образа) |
+| Дополнительный балл за нагрузочный отчёт | [Методика и результаты](benchmark/report.md) |
 
 ## Источники данных
 
-- Модель [onnxmodelzoo/mnist-12](https://huggingface.co/onnxmodelzoo/mnist-12/tree/1cd752f4a3d818fa215aa621c78b8a10a4a1a3a5), ревизия `1cd752f4a3d818fa215aa621c78b8a10a4a1a3a5`. Весовой файл совпадает с копией [ONNX Model Zoo](https://github.com/onnx/models/blob/main/validated/vision/classification/mnist/model/mnist-12.onnx) по SHA-256 `5c688690f8bacf667d4c2074af5ad0646ca328d7ab03eccf944a65b320171bdd`. [Лицензия модели Apache 2.0](models/LICENSE).
-- Пример запроса использует первый снимок из тестовой части [MNIST](https://yann.lecun.com/exdb/mnist/) Яна Лекуна, Коринны Кортес и Кристофера Бёрджеса. Пиксели преобразованы в числа от 0 до 1.
+- Веса MNIST-12 распространяются по Apache 2.0. Файл весов в репозитории проверен по SHA-256 оригинала с Hugging Face. [Модель](https://huggingface.co/onnxmodelzoo/mnist-12) · [Лицензия модели](models/LICENSE).
+- Тесты берут первые три изображения каждой цифры в исходном порядке тестовой части MNIST. У записи есть исходный индекс, метка и 28 строк пикселей. Пиксели делятся на 255 при формировании запроса. [Размеченные примеры](examples/mnist-test-samples.json) · [Описание MNIST](https://huggingface.co/datasets/ylecun/mnist).
