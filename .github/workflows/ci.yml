@@ -43,7 +43,19 @@ jobs:
           printf 'Local image size: %s bytes\n' "$size"
           test "$size" -lt 1000000000
           docker run --detach --name mnist --cpus=4 --memory=16g -p 127.0.0.1:8000:8000 "$TEST_IMAGE"
-          curl --fail --silent --show-error --retry 25 --retry-connrefused --retry-delay 1 \
+          for attempt in {1..30}; do
+            if curl --fail --silent --max-time 2 --output /dev/null \
+              http://127.0.0.1:8000/v2/health/ready; then
+              printf 'MNIST API is ready after %s readiness probe(s).\n' "$attempt"
+              break
+            fi
+            if [[ "$(docker inspect --format '{{.State.Running}}' mnist)" != true ]]; then
+              printf 'MNIST container exited before becoming ready.\n' >&2
+              exit 1
+            fi
+            sleep 1
+          done
+          curl --fail --silent --show-error --max-time 2 \
             http://127.0.0.1:8000/v2/health/ready
 
       - name: Verify the REST contract and generated inputs
