@@ -1,5 +1,7 @@
 # ДЗ1 по MLOps. Сервис распознавания цифр
 
+[![GitHub Actions](https://github.com/alexey077/mlops_hw1/actions/workflows/ci.yml/badge.svg)](https://github.com/alexey077/mlops_hw1/actions/workflows/ci.yml)
+
 Проект запускает готовую модель [MNIST-12 с Hugging Face](https://huggingface.co/onnxmodelzoo/mnist-12) и принимает запросы по [Open Inference Protocol V2](https://github.com/kserve/open-inference-protocol/blob/main/specification/protocol/inference_rest.md) через REST. Один запрос содержит одно чёрно-белое изображение размером 28 × 28. Модель возвращает 10 оценок классов от 0 до 9. Индекс наибольшей оценки — предсказанная цифра.
 
 ## Запуск опубликованного образа
@@ -7,28 +9,31 @@
 | Параметр | Значение |
 | --- | --- |
 | Реестр | [GHCR](https://github.com/alexey077/mlops_hw1/pkgs/container/mlops_hw1) |
-| Образ | `ghcr.io/alexey077/mlops_hw1:latest` |
+| Образ для сдачи | `ghcr.io/alexey077/mlops_hw1@sha256:89ce9d25788d17cc4df452ad858731968f4c6483d5cab7236db764d772c39460` |
+| Последняя успешная сборка | `ghcr.io/alexey077/mlops_hw1:latest` |
+| Размер для `linux/amd64` в реестре | 85,7 МБ |
 | Платформа | `linux/amd64` |
 | Порт в контейнере | `8000` |
 | Имя и версия модели | `mnist`, `1` |
 | Метаданные для автопроверки | `GET /v2/models/mnist` |
 
-Выполните эти команды в терминале с работающим Docker.
+Образ для сдачи доступен из публичного GHCR. Для скачивания учётная запись не нужна.
 
 ```bash
-docker pull --platform linux/amd64 ghcr.io/alexey077/mlops_hw1:latest
+model_image=ghcr.io/alexey077/mlops_hw1@sha256:89ce9d25788d17cc4df452ad858731968f4c6483d5cab7236db764d772c39460
+docker pull --platform linux/amd64 "$model_image"
 docker run --rm --platform linux/amd64 --name mnist \
-  --cpus=4 --memory=16g -p 8000:8000 ghcr.io/alexey077/mlops_hw1:latest
+  --cpus=4 --memory=16g -p 8000:8000 "$model_image"
 ```
 
-Модель входит в образ и загружается при старте. Для предсказаний контейнеру достаточно CPU. Чтобы закрепить версию для сдачи, используйте тег `sha-<commit>` или адрес с дайджестом `ghcr.io/alexey077/mlops_hw1@sha256:<digest>` из раздела **Summary** успешного [запуска Actions](https://github.com/alexey077/mlops_hw1/actions/workflows/ci.yml).
+Модель входит в образ и загружается при старте. Для предсказаний контейнеру достаточно CPU. Образ собран из ревизии `8a48f7e`. Сборка, тесты и публикация прошли в [GitHub Actions #2](https://github.com/alexey077/mlops_hw1/actions/runs/50851345702).
 
 ## Проверка сервиса
 
 Клонируйте репозиторий, откройте второй терминал в папке проекта и выполните команды при запущенном контейнере.
 
 ```bash
-curl -fsS http://127.0.0.1:8000/v2/health/ready
+curl -fsS --retry 25 --retry-all-errors --retry-delay 1 http://127.0.0.1:8000/v2/health/ready
 curl -fsS http://127.0.0.1:8000/v2/models/mnist
 curl -fsS -H 'Content-Type: application/json' \
   --data-binary @examples/digit-7.json \
@@ -68,7 +73,9 @@ docker run --rm --platform linux/amd64 --cpus=4 --memory=16g \
 
 ## Нагрузочное тестирование
 
-Пайплайн сохраняет отчёт и исходные метрики в артефакте `benchmark` на странице запуска. Локально тот же сценарий можно запустить с установленным k6 1.6.0 и уже работающим сервисом.
+При 20 виртуальных пользователях сервис обработал 329,68 запроса в секунду при p95 90,86 мс. Все 9 089 запросов в трёх измерениях прошли без ошибок. [Отчёт о нагрузочном тестировании](benchmark/report.md) · [Исходные метрики в GitHub Actions](https://github.com/alexey077/mlops_hw1/actions/runs/50851345702/artifacts/17459847574).
+
+Для локального прогона нужен k6 1.6.0 и запущенный сервис.
 
 ```bash
 mkdir -p benchmark/results
