@@ -1,0 +1,127 @@
+name: Verify and publish
+
+on:
+  pull_request:
+    paths-ignore:
+      - 'README.md'
+      - 'benchmark/report*.md'
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'README.md'
+      - 'benchmark/report*.md'
+  workflow_dispatch:
+
+concurrency:
+  group: mlops-hw1-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  TEST_IMAGE: mlops-hw1:test
+  K6_IMAGE: grafana/k6:1.6.0
+  TARGET_PLATFORM: linux/amd64
+
+jobs:
+  verify:
+    name: Build, run and test the image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        run: docker buildx build --platform "$TARGET_PLATFORM" --tag "$TEST_IMAGE" --load .
+
+      - name: Check size and start under the course resource limits
+        run: |
+          size=$(docker image inspect "$TEST_IMAGE" --format '{{.Size}}')
+          printf 'Local image size: %s bytes\n' "$size"
+          test "$size" -lt 1000000000
+          docker run --detach --name mnist --cpus=4 --memory=16g -p 127.0.0.1:8000:8000 "$TEST_IMAGE"
+          curl --fail --silent --show-error --retry 25 --retry-connrefused --retry-delay 1 \
+            http://127.0.0.1:8000/v2/health/ready
+
+      - name: Verify the REST contract and generated inputs
+        run: python3 tests/test_contract.py
+
+      - name: Run the load test
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p benchmark/results
+          docker pull "$K6_IMAGE"
+          run_k6() {
+            docker run --rm --network host --user "$(id -u):$(id -g)" \
+              -v "$PWD:/src:ro" -v "$PWD/benchmark/results:/results" \
+              -w /src -e VUS="$1" -e DURATION="$2" -e RESULT_PATH="$3" \
+              "$K6_IMAGE" run --quiet benchmark/load.js
+          }
+          run_k6 1 5s ''
+          for vus in 1 5 20; do
+            run_k6 "$vus" 20s "/results/vus-${vus}.json"
+          done
+          cpu_count=$(nproc)
+          ram_gib=$(awk '/^MemTotal:/ {printf "%.1f", $2 / 1024 / 1024}' /proc/meminfo)
+          cpu_model=$(awk -F ': ' '/^model name/ {print $2; exit}' /proc/cpuinfo)
+          python3 benchmark/render_report.py benchmark/results \
+            --revision "$GITHUB_SHA" \
+            --environment "Контейнер Linux amd64 с лимитами 4 CPU и 16 ГиБ памяти, четыре процесса Uvicorn. GitHub Actions, Ubuntu 24.04, $cpu_count доступных CPU ($cpu_model), $ram_gib ГиБ памяти. k6 и сервис работали на одном runner." \
+            --output benchmark/results/report.md
+          cat benchmark/results/report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Store the benchmark report and raw measurements
+        if: always() && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark
+          path: benchmark/results/
+          if-no-files-found: ignore
+
+      - name: Show service logs when a check fails
+        if: failure()
+        run: docker logs mnist
+
+  publish:
+    name: Publish a verified revision to GHCR
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in and publish the image with an SBOM
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx build --platform "$TARGET_PLATFORM" --sbom=true --push \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$image:sha-$GITHUB_SHA" --tag "$image:latest" \
+            --metadata-file "$RUNNER_TEMP/image-build.json" .
+
+      - name: Verify the registry manifest and compressed size
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/image-build.json")
+          platform_digest=$(docker buildx imagetools inspect --raw "$image@$digest" \
+            | jq -er '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest')
+          size=$(docker buildx imagetools inspect --raw "$image@$platform_digest" \
+            | jq -er '[.config.size, (.layers[].size)] | add')
+          test "$size" -lt 1000000000
+          {
+            printf '### GHCR image\n\n'
+            printf -- '- Immutable reference: %s@%s\n' "$image" "$digest"
+            printf -- '- Revision tag: %s:sha-%s\n' "$image" "$GITHUB_SHA"
+            printf -- '- Compressed Linux amd64 image size: %s bytes\n' "$size"
+          } >> "$GITHUB_STEP_SUMMARY"

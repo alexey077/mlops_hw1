@@ -1,0 +1,7 @@
+**
+!Dockerfile
+!requirements.txt
+!service.py
+!models/
+!models/mnist-12.onnx
+!models/LICENSE
